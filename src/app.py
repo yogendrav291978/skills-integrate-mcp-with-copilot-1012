@@ -6,10 +6,20 @@ for extracurricular activities at Mergington High School.
 """
 
 from fastapi import FastAPI, HTTPException
+from fastapi import Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
 from pathlib import Path
+
+from src.auth import (
+    create_teacher_session,
+    delete_teacher_session,
+    get_session_teacher,
+    load_teacher_accounts,
+    verify_password,
+)
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +28,8 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+SESSION_COOKIE_NAME = "teacher_session"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
 
 # In-memory activity database
 activities = {
@@ -78,9 +90,71 @@ activities = {
 }
 
 
+class TeacherCredentials(BaseModel):
+    username: str
+    password: str
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.get("/auth/me")
+def get_auth_status(request: Request):
+    username = get_session_teacher(request.cookies.get(SESSION_COOKIE_NAME))
+    return {"authenticated": username is not None, "username": username}
+
+
+@app.post("/auth/login")
+def login(credentials: TeacherCredentials, response: Response):
+    try:
+        teachers = load_teacher_accounts()
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher login is not configured. Run python src/create_teacher.py.",
+        ) from error
+    except ValueError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="The teacher credentials file is invalid.",
+        ) from error
+
+    if not teachers:
+        raise HTTPException(
+            status_code=503,
+            detail="No teacher accounts are configured. Run python src/create_teacher.py.",
+        )
+
+    password_hash = teachers.get(credentials.username)
+    if password_hash is None or not verify_password(
+        credentials.password, password_hash
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    token = create_teacher_session(credentials.username)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=60 * 60,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+    )
+    return {"message": "Logged in", "username": credentials.username}
+
+
+@app.post("/auth/logout")
+def logout(request: Request, response: Response):
+    delete_teacher_session(request.cookies.get(SESSION_COOKIE_NAME))
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+    )
+    return {"message": "Logged out"}
 
 
 @app.get("/activities")
@@ -89,8 +163,10 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +187,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -130,3 +208,10 @@ def unregister_from_activity(activity_name: str, email: str):
     # Remove student
     activity["participants"].remove(email)
     return {"message": f"Unregistered {email} from {activity_name}"}
+
+
+def require_teacher(request: Request) -> str:
+    username = get_session_teacher(request.cookies.get(SESSION_COOKIE_NAME))
+    if username is None:
+        raise HTTPException(status_code=401, detail="Teacher login required.")
+    return username
